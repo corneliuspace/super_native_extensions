@@ -237,7 +237,7 @@ impl PlatformDragContext {
             crColorKey: COLORREF(0xFFFFFFFF),
         };
         unsafe {
-            helper.InitializeFromBitmap(&mut image as *mut _, &data_object)?;
+            // helper.InitializeFromBitmap(&mut image as *mut _, &data_object)?;
         }
 
         let mut allowed_effects: u32 = 0;
