@@ -7,7 +7,6 @@ use std::{
 
 use irondash_engine_context::EngineContext;
 use irondash_message_channel::{Late, Value};
-use irondash_run_loop::RunLoop;
 use log::warn;
 use windows::{
     core::{implement, ComInterface, PCWSTR},
@@ -506,23 +505,22 @@ impl IDropTarget_Impl for DropTarget {
         pt: &POINTL,
         pdweffect: *mut DROPEFFECT,
     ) -> windows::core::Result<()> {
-        if let Some(drop_target_helper) = &self.drop_target_helper {
-            unsafe {
-                drop_target_helper
-                    .DragEnter(
-                        self.hwnd,
-                        pdataobj.unwrap(),
-                        pt as *const POINTL as *const _,
-                        *pdweffect,
-                    )
-                    .ok(); // Logging the error here is pretty useless since we have
-                           // no control over either the data object or drop target helper.
-            }
-        }
         if let Some(context) = self.platform_context.upgrade() {
             context
                 .on_drag_enter(pdataobj, grfkeystate, pt, pdweffect)
                 .ok_log();
+        }
+        if let (Some(drop_target_helper), Some(data_obj)) = (&self.drop_target_helper, pdataobj) {
+            unsafe {
+                drop_target_helper
+                    .DragEnter(
+                        self.hwnd,
+                        data_obj,
+                        pt as *const POINTL as *const _,
+                        *pdweffect,
+                    )
+                    .ok();
+            }
         }
         Ok(())
     }
@@ -533,15 +531,15 @@ impl IDropTarget_Impl for DropTarget {
         pt: &POINTL,
         pdweffect: *mut DROPEFFECT,
     ) -> windows::core::Result<()> {
+        if let Some(context) = self.platform_context.upgrade() {
+            context.on_drag_over(grfkeystate, pt, pdweffect).ok_log();
+        }
         if let Some(drop_target_helper) = &self.drop_target_helper {
             unsafe {
                 drop_target_helper
                     .DragOver(pt as *const POINTL as *const _, *pdweffect)
                     .ok();
             }
-        }
-        if let Some(context) = self.platform_context.upgrade() {
-            context.on_drag_over(grfkeystate, pt, pdweffect).ok_log();
         }
         Ok(())
     }
@@ -565,21 +563,21 @@ impl IDropTarget_Impl for DropTarget {
         pt: &POINTL,
         pdweffect: *mut DROPEFFECT,
     ) -> windows::core::Result<()> {
-        if let Some(drop_target_helper) = &self.drop_target_helper {
+        if let Some(context) = self.platform_context.upgrade() {
+            context
+                .on_drop(pdataobj, grfkeystate, pt, pdweffect)
+                .ok_log();
+        }
+        if let (Some(drop_target_helper), Some(data_obj)) = (&self.drop_target_helper, pdataobj) {
             unsafe {
                 drop_target_helper
                     .Drop(
-                        pdataobj.unwrap(),
+                        data_obj,
                         pt as *const POINTL as *const _,
                         *pdweffect,
                     )
                     .ok();
             }
-        }
-        if let Some(context) = self.platform_context.upgrade() {
-            context
-                .on_drop(pdataobj, grfkeystate, pt, pdweffect)
-                .ok_log();
         }
         Ok(())
     }

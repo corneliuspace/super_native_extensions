@@ -21,7 +21,7 @@ use windows::{
         System::{
             Com::{
                 IAdviseSink, IBindCtx, IDataObject, IDataObject_Impl, IStream, DATADIR_GET,
-                FORMATETC, STGMEDIUM, STGMEDIUM_0, STREAM_SEEK_END, STREAM_SEEK_SET, TYMED,
+                FORMATETC, STGMEDIUM, STGMEDIUM_0, STREAM_SEEK_SET, TYMED,
                 TYMED_HGLOBAL, TYMED_ISTREAM,
             },
             DataExchange::RegisterClipboardFormatW,
@@ -541,7 +541,7 @@ impl IDataObject_Impl for DataObject {
                     let stream =
                         stream.ok_or_else(|| windows::core::Error::from(DV_E_FORMATETC))?;
                     unsafe {
-                        stream.Seek(0, STREAM_SEEK_END, None)?;
+                        stream.Seek(0, STREAM_SEEK_SET, None)?;
                     }
                     Ok(STGMEDIUM {
                         tymed: TYMED_ISTREAM.0 as u32,

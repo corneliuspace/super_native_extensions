@@ -8,21 +8,24 @@ use irondash_engine_context::EngineContext;
 use irondash_message_channel::{Late, Value};
 use irondash_run_loop::RunLoop;
 use windows::{
-    core::implement,
-    Win32::{
-        Foundation::{
-            BOOL, COLORREF, DRAGDROP_S_CANCEL, DRAGDROP_S_DROP, DRAGDROP_S_USEDEFAULTCURSORS, HWND,
-            POINT, SIZE, S_OK,
+        core::implement,
+        Win32::{
+            Foundation::{
+                BOOL, COLORREF, DRAGDROP_S_CANCEL, DRAGDROP_S_DROP, DRAGDROP_S_USEDEFAULTCURSORS, HWND,
+                LPARAM, POINT, SIZE, S_OK,
+            },
+            System::{
+                Ole::{DoDragDrop, IDropSource, IDropSource_Impl, DROPEFFECT, DROPEFFECT_NONE},
+                SystemServices::{MK_LBUTTON, MODIFIERKEYS_FLAGS},
+                Threading::GetCurrentThreadId,
+            },
+            UI::{
+                Shell::{CLSID_DragDropHelper, IDragSourceHelper, IDropTargetHelper, SHDRAGIMAGE},
+                WindowsAndMessaging::{
+                    EnumThreadWindows, GetClassNameW, GetCursorPos, IsWindowVisible, ShowWindow, SW_HIDE,
+                },
+            },
         },
-        System::{
-            Ole::{DoDragDrop, IDropSource, IDropSource_Impl, DROPEFFECT, DROPEFFECT_NONE},
-            SystemServices::{MK_LBUTTON, MODIFIERKEYS_FLAGS},
-        },
-        UI::{
-            Shell::{CLSID_DragDropHelper, IDragSourceHelper, SHDRAGIMAGE},
-            WindowsAndMessaging::GetCursorPos,
-        },
-    },
 };
 
 use crate::{
@@ -119,6 +122,32 @@ impl IDropSource_Impl for DropSource {
         DRAGDROP_S_USEDEFAULTCURSORS
     }
 }
+
+unsafe extern "system" fn hide_sys_drag_image_proc(hwnd: HWND, _lparam: LPARAM) -> BOOL {
+        let mut class_name = [0u16; 64];
+        let len = GetClassNameW(hwnd, &mut class_name);
+        if len > 0 && String::from_utf16_lossy(&class_name[..len as usize]) == "SysDragImage" {
+            if IsWindowVisible(hwnd).as_bool() {
+                let _ = ShowWindow(hwnd, SW_HIDE);
+            }
+        }
+        BOOL(1) // continue enumerating
+    }
+
+    fn cleanup_orphaned_drag_image() {
+        if let Ok(target_helper) = create_instance::<IDropTargetHelper>(&CLSID_DragDropHelper) {
+            unsafe {
+                let _ = target_helper.Show(false);
+            }
+        }
+        unsafe {
+            let _ = EnumThreadWindows(
+                GetCurrentThreadId(),
+                Some(hide_sys_drag_image_proc),
+                LPARAM(0),
+            );
+        }
+    }
 
 impl PlatformDragContext {
     pub fn new(
@@ -231,7 +260,9 @@ impl PlatformDragContext {
                 DROPEFFECT(allowed_effects),
                 &mut effects_out as *mut DROPEFFECT,
             );
-        }
+          }
+
+          cleanup_orphaned_drag_image();
 
         // Yield briefly after DoDragDrop returns so the run loop can flush
         // any pending cross-process COM messages from other running instances
