@@ -89,6 +89,17 @@ pub fn extract_formats(object: &IDataObject) -> windows::core::Result<Vec<FORMAT
 }
 
 pub fn image_data_to_hbitmap(image: &ImageData) -> NativeExtensionsResult<HBITMAP> {
+    image_data_to_hbitmap_internal(image, false)
+}
+
+pub fn image_data_to_premultiplied_hbitmap(image: &ImageData) -> NativeExtensionsResult<HBITMAP> {
+    image_data_to_hbitmap_internal(image, true)
+}
+
+fn image_data_to_hbitmap_internal(
+    image: &ImageData,
+    premultiply: bool,
+) -> NativeExtensionsResult<HBITMAP> {
     let bitmap = BITMAPINFO {
         bmiHeader: BITMAPINFOHEADER {
             biSize: size_of::<BITMAPINFOHEADER>() as u32,
@@ -141,7 +152,17 @@ pub fn image_data_to_hbitmap(image: &ImageData) -> NativeExtensionsResult<HBITMA
                 );
 
                 // ByteFormat.rawStraightRgba already has unpremultiplied alpha
-                // but channel order is different.
+                // but channel order is different. UpdateLayeredWindow requires
+                // premultiplied alpha whereas IDragSourceHelper expects straight.
+                let (b, g, r) = if premultiply {
+                    (
+                        (b * a + 127) / 255,
+                        (g * a + 127) / 255,
+                        (r * a + 127) / 255,
+                    )
+                } else {
+                    (b, g, r)
+                };
 
                 *dst_line.offset(x) = b as u8;
                 *dst_line.offset(x + 1) = g as u8;

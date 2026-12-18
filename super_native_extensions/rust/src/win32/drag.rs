@@ -1,35 +1,43 @@
 use std::{
     cell::{Cell, RefCell},
     collections::HashMap,
+    mem::size_of,
     rc::{Rc, Weak},
+    sync::Once,
 };
 
 use irondash_engine_context::EngineContext;
 use irondash_message_channel::{Late, Value};
 use irondash_run_loop::RunLoop;
 use windows::{
-        core::implement,
-        Win32::{
-            Foundation::{
-                BOOL, COLORREF, DRAGDROP_S_CANCEL, DRAGDROP_S_DROP, DRAGDROP_S_USEDEFAULTCURSORS, HWND,
-                LPARAM, POINT, SIZE, S_OK,
-            },
-            System::{
-                Ole::{DoDragDrop, IDropSource, IDropSource_Impl, DROPEFFECT, DROPEFFECT_NONE},
-                SystemServices::{MK_LBUTTON, MODIFIERKEYS_FLAGS},
-                Threading::GetCurrentThreadId,
-            },
-            UI::{
-                Shell::{CLSID_DragDropHelper, IDragSourceHelper, IDropTargetHelper, SHDRAGIMAGE},
-                WindowsAndMessaging::{
-                    EnumThreadWindows, GetClassNameW, GetCursorPos, IsWindowVisible, ShowWindow, SW_HIDE,
-                },
-            },
+    core::{implement, w},
+    Win32::{
+        Foundation::{
+            BOOL, COLORREF, DRAGDROP_S_CANCEL, DRAGDROP_S_DROP, DRAGDROP_S_USEDEFAULTCURSORS,
+            HINSTANCE, HWND, LPARAM, LRESULT, POINT, SIZE, S_OK, WPARAM,
         },
+        Graphics::Gdi::{
+            CreateCompatibleDC, DeleteDC, DeleteObject, GetDC, ReleaseDC, SelectObject,
+            AC_SRC_ALPHA, AC_SRC_OVER, BLENDFUNCTION, HGDIOBJ,
+        },
+        System::{
+            LibraryLoader::GetModuleHandleW,
+            Ole::{DoDragDrop, IDropSource, IDropSource_Impl, DROPEFFECT, DROPEFFECT_NONE},
+            SystemServices::{MK_LBUTTON, MODIFIERKEYS_FLAGS},
+        },
+        UI::WindowsAndMessaging::{
+            CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos, RegisterClassExW,
+            SetWindowPos, ShowWindow, UpdateLayeredWindow, HMENU, HTTRANSPARENT, HWND_TOPMOST,
+            MA_NOACTIVATE, SWP_NOACTIVATE, SWP_NOOWNERZORDER, SWP_NOSIZE, SW_HIDE,
+            SW_SHOWNOACTIVATE, ULW_ALPHA, WM_DPICHANGED, WM_MOUSEACTIVATE, WM_NCHITTEST,
+            WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+            WS_EX_TRANSPARENT, WS_POPUP,
+        },
+    },
 };
 
 use crate::{
-    api_model::{DataProviderId, DragConfiguration, DragRequest, DropOperation, Point},
+    api_model::{DataProviderId, DragConfiguration, DragRequest, DropOperation, ImageData, Point},
     drag_manager::{
         DataProviderEntry, DragSessionId, PlatformDragContextDelegate, PlatformDragContextId,
     },
@@ -40,7 +48,7 @@ use crate::{
 };
 
 use super::{
-    common::{create_instance, image_data_to_hbitmap},
+    common::image_data_to_premultiplied_hbitmap,
     data_object::DataObjectExt,
     drag_common::DropOperationExt,
 };
@@ -58,26 +66,202 @@ pub struct PlatformDragContext {
     current_session: RefCell<Option<DragSession>>,
 }
 
+static REGISTER_PREVIEW_CLASS: Once = Once::new();
+const PREVIEW_CLASS_NAME: windows::core::PCWSTR = w!("SuperNativeExtensionsDragPreview");
+
+unsafe extern "system" fn drag_preview_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_NCHITTEST => LRESULT(HTTRANSPARENT as isize),
+        WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
+        // Prevent PerMonitorV2 from rescaling the layered bitmap across monitors.
+        WM_DPICHANGED => LRESULT(0),
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+struct DragPreviewWindow {
+    hwnd: Cell<HWND>,
+    offset: POINT,
+    last_pos: Cell<POINT>,
+}
+
+impl DragPreviewWindow {
+    fn create(image: &ImageData, offset: POINT) -> NativeExtensionsResult<Rc<Self>> {
+        let hinstance: HINSTANCE = unsafe { GetModuleHandleW(None)? }.into();
+        REGISTER_PREVIEW_CLASS.call_once(|| {
+            let wc = WNDCLASSEXW {
+                cbSize: size_of::<WNDCLASSEXW>() as u32,
+                lpfnWndProc: Some(drag_preview_wnd_proc),
+                hInstance: hinstance,
+                lpszClassName: PREVIEW_CLASS_NAME,
+                ..Default::default()
+            };
+            unsafe {
+                RegisterClassExW(&wc);
+            }
+        });
+
+        let hbitmap = image_data_to_premultiplied_hbitmap(image)?;
+
+        let mut cursor_pos = POINT::default();
+        unsafe { GetCursorPos(&mut cursor_pos as *mut _).ok_log() };
+        let x = cursor_pos.x - offset.x;
+        let y = cursor_pos.y - offset.y;
+
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WS_EX_LAYERED
+                    | WS_EX_TRANSPARENT
+                    | WS_EX_TOOLWINDOW
+                    | WS_EX_TOPMOST
+                    | WS_EX_NOACTIVATE,
+                PREVIEW_CLASS_NAME,
+                w!(""),
+                WS_POPUP,
+                x,
+                y,
+                image.width,
+                image.height,
+                HWND(0),
+                HMENU(0),
+                hinstance,
+                None,
+            )
+        };
+
+        if hwnd.0 == 0 {
+            unsafe {
+                let _ = DeleteObject(HGDIOBJ(hbitmap.0));
+            }
+            return Err(windows::core::Error::from_win32().into());
+        }
+
+        unsafe {
+            let screen_dc = GetDC(HWND(0));
+            let mem_dc = CreateCompatibleDC(screen_dc);
+            let old_obj = SelectObject(mem_dc, HGDIOBJ(hbitmap.0));
+
+            let dst_pt = POINT { x, y };
+            let size = SIZE {
+                cx: image.width,
+                cy: image.height,
+            };
+            let src_pt = POINT { x: 0, y: 0 };
+            let blend = BLENDFUNCTION {
+                BlendOp: AC_SRC_OVER as u8,
+                BlendFlags: 0,
+                SourceConstantAlpha: 255,
+                AlphaFormat: AC_SRC_ALPHA as u8,
+            };
+
+            let update_res = UpdateLayeredWindow(
+                hwnd,
+                screen_dc,
+                Some(&dst_pt),
+                Some(&size),
+                mem_dc,
+                Some(&src_pt),
+                COLORREF(0),
+                Some(&blend),
+                ULW_ALPHA,
+            );
+
+            SelectObject(mem_dc, old_obj);
+            let _ = DeleteDC(mem_dc);
+            ReleaseDC(HWND(0), screen_dc);
+            let _ = DeleteObject(HGDIOBJ(hbitmap.0));
+
+            if let Err(err) = update_res {
+                let _ = DestroyWindow(hwnd);
+                return Err(err.into());
+            }
+
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        }
+
+        Ok(Rc::new(Self {
+            hwnd: Cell::new(hwnd),
+            offset,
+            last_pos: Cell::new(cursor_pos),
+        }))
+    }
+
+    fn move_to(&self, cursor_pos: POINT) {
+        let hwnd = self.hwnd.get();
+        if hwnd.0 == 0 {
+            return;
+        }
+        let prev = self.last_pos.get();
+        if prev.x == cursor_pos.x && prev.y == cursor_pos.y {
+            return;
+        }
+        self.last_pos.set(cursor_pos);
+        unsafe {
+            let _ = SetWindowPos(
+                hwnd,
+                HWND_TOPMOST,
+                cursor_pos.x - self.offset.x,
+                cursor_pos.y - self.offset.y,
+                0,
+                0,
+                SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+            );
+        }
+    }
+
+    fn hide(&self) {
+        let hwnd = self.hwnd.get();
+        if hwnd.0 != 0 {
+            unsafe {
+                let _ = ShowWindow(hwnd, SW_HIDE);
+            }
+        }
+    }
+
+    fn destroy(&self) {
+        let hwnd = self.hwnd.replace(HWND(0));
+        if hwnd.0 != 0 {
+            unsafe {
+                let _ = DestroyWindow(hwnd);
+            }
+        }
+    }
+}
+
+impl Drop for DragPreviewWindow {
+    fn drop(&mut self) {
+        self.destroy();
+    }
+}
+
 #[implement(IDropSource)]
 pub struct DropSource {
     platform_context: Weak<PlatformDragContext>,
     last_reported_location: RefCell<Point>,
     session_id: DragSessionId,
     cancelled: Rc<Cell<bool>>,
+    preview_window: Option<Rc<DragPreviewWindow>>,
 }
 
 #[allow(non_snake_case)]
 impl DropSource {
-    pub fn create(
+    fn create(
         platform_context: Weak<PlatformDragContext>,
         session_id: DragSessionId,
         cancelled: Rc<Cell<bool>>,
+        preview_window: Option<Rc<DragPreviewWindow>>,
     ) -> IDropSource {
         Self {
             platform_context,
             session_id,
             last_reported_location: RefCell::new(Point::default()),
             cancelled,
+            preview_window,
         }
         .into()
     }
@@ -91,13 +275,22 @@ impl IDropSource_Impl for DropSource {
         grfkeystate: MODIFIERKEYS_FLAGS,
     ) -> windows::core::HRESULT {
         if fescapepressed.as_bool() {
+            if let Some(preview) = &self.preview_window {
+                preview.hide();
+            }
             self.cancelled.replace(true);
             DRAGDROP_S_CANCEL
         } else if grfkeystate.0 & MK_LBUTTON.0 == 0 {
+            if let Some(preview) = &self.preview_window {
+                preview.hide();
+            }
             DRAGDROP_S_DROP
         } else {
             let mut cursor_pos = POINT::default();
             unsafe { GetCursorPos(&mut cursor_pos as *mut _).ok_log() };
+            if let Some(preview) = &self.preview_window {
+                preview.move_to(cursor_pos);
+            }
             if let Some(context) = self.platform_context.upgrade() {
                 if let Some(delegate) = context.delegate.upgrade() {
                     let location = Point {
@@ -122,32 +315,6 @@ impl IDropSource_Impl for DropSource {
         DRAGDROP_S_USEDEFAULTCURSORS
     }
 }
-
-unsafe extern "system" fn hide_sys_drag_image_proc(hwnd: HWND, _lparam: LPARAM) -> BOOL {
-        let mut class_name = [0u16; 64];
-        let len = GetClassNameW(hwnd, &mut class_name);
-        if len > 0 && String::from_utf16_lossy(&class_name[..len as usize]) == "SysDragImage" {
-            if IsWindowVisible(hwnd).as_bool() {
-                let _ = ShowWindow(hwnd, SW_HIDE);
-            }
-        }
-        BOOL(1) // continue enumerating
-    }
-
-    fn cleanup_orphaned_drag_image() {
-        if let Ok(target_helper) = create_instance::<IDropTargetHelper>(&CLSID_DragDropHelper) {
-            unsafe {
-                let _ = target_helper.Show(false);
-            }
-        }
-        unsafe {
-            let _ = EnumThreadWindows(
-                GetCurrentThreadId(),
-                Some(hide_sys_drag_image_proc),
-                LPARAM(0),
-            );
-        }
-    }
 
 impl PlatformDragContext {
     pub fn new(
@@ -216,29 +383,20 @@ impl PlatformDragContext {
         let drag_image = drag_image.with_shadow(10);
 
         let data_object = DataObject::create(providers);
-        let helper: IDragSourceHelper = create_instance(&CLSID_DragDropHelper)?;
-        let hbitmap = image_data_to_hbitmap(&drag_image.image_data)?;
         let device_pixel_ratio = drag_image.image_data.device_pixel_ratio.unwrap_or(1.0);
         let point_in_rect = Point {
             x: (request.position.x - drag_image.rect.x) * device_pixel_ratio,
             y: (request.position.y - drag_image.rect.y) * device_pixel_ratio,
         };
-
-        let mut image = SHDRAGIMAGE {
-            sizeDragImage: SIZE {
-                cx: drag_image.image_data.width,
-                cy: drag_image.image_data.height,
-            },
-            ptOffset: POINT {
-                x: point_in_rect.x as i32,
-                y: point_in_rect.y as i32,
-            },
-            hbmpDragImage: hbitmap,
-            crColorKey: COLORREF(0xFFFFFFFF),
+        let preview_offset = POINT {
+            x: point_in_rect.x as i32,
+            y: point_in_rect.y as i32,
         };
-        unsafe {
-            // helper.InitializeFromBitmap(&mut image as *mut _, &data_object)?;
-        }
+        let preview_window = if drag_image.image_data.width > 0 && drag_image.image_data.height > 0 {
+            DragPreviewWindow::create(&drag_image.image_data, preview_offset).ok_log()
+        } else {
+            None
+        };
 
         let mut allowed_effects: u32 = 0;
         for operation in &request.configuration.allowed_operations {
@@ -251,7 +409,12 @@ impl PlatformDragContext {
         }));
 
         let cancelled = Rc::new(Cell::new(false));
-        let drop_source = DropSource::create(self.weak_self.clone(), session_id, cancelled.clone());
+        let drop_source = DropSource::create(
+            self.weak_self.clone(),
+            session_id,
+            cancelled.clone(),
+            preview_window.clone(),
+        );
         let mut effects_out = DROPEFFECT_NONE;
         unsafe {
             let _ = DoDragDrop(
@@ -260,9 +423,11 @@ impl PlatformDragContext {
                 DROPEFFECT(allowed_effects),
                 &mut effects_out as *mut DROPEFFECT,
             );
-          }
+        }
 
-          cleanup_orphaned_drag_image();
+        if let Some(preview) = preview_window {
+            preview.destroy();
+        }
 
         // Yield briefly after DoDragDrop returns so the run loop can flush
         // any pending cross-process COM messages from other running instances
